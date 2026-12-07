@@ -1,36 +1,20 @@
-"""Local, single-turn privacy gateway demo."""
+"""Single-turn masking, provider call, and local restoration."""
 import re
 from collections import Counter
-from pathlib import Path
+from collections.abc import Callable
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from .spans import Span, resolve_overlaps
+from .tier1_rules import Tier1Rules
 
-from .pipeline.tier1_rules import Tier1Rules
-from .schemas import EntityType
-
-app = FastAPI(title="PII Gateway PoC")
 rules = Tier1Rules()
 token_pattern = re.compile(r"<[A-Z_]+_\d+>")
 
 
-class Prompt(BaseModel):
-    prompt: str = Field(min_length=1, max_length=20_000)
-
-
-def demo_provider(sanitized_prompt: str) -> str:
-    return f"Demo provider received:\n{sanitized_prompt}"
-
-
-@app.get("/")
-def index():
-    return FileResponse(Path(__file__).parent / "static" / "index.html")
-
-
-@app.post("/poc/run")
-def run(request: Prompt):
-    prompt = request.prompt
+def run_gateway(
+    prompt: str,
+    provider: Callable[[str], str],
+    detectors: tuple[Callable[[str], list[Span]], ...] = (rules.detect,),
+) -> dict:
     counts = Counter()
     reserved = set(token_pattern.findall(prompt))
     replacements = {}
@@ -38,7 +22,8 @@ def run(request: Prompt):
     entities = []
     parts = []
     cursor = 0
-    for span in rules.detect(prompt):
+    candidates = [span for detect in detectors for span in detect(prompt)]
+    for span in resolve_overlaps(candidates):
         original = prompt[span.start:span.end]
         kind = span.type
         key = (kind, original)
@@ -49,8 +34,7 @@ def run(request: Prompt):
                 if token not in reserved:
                     break
             replacements[key] = token
-            if kind == EntityType.EMAIL_ADDRESS:
-                restore[token] = original
+            restore[token] = original
         token = replacements[key]
         parts.extend((prompt[cursor:span.start], token))
         cursor = span.end
@@ -58,7 +42,7 @@ def run(request: Prompt):
 
     parts.append(prompt[cursor:])
     sanitized = "".join(parts)
-    provider_reply = demo_provider(sanitized)
+    provider_reply = provider(sanitized)
     return {
         "sanitized_prompt": sanitized,
         "provider_reply": provider_reply,
